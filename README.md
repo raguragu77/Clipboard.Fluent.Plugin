@@ -6,6 +6,9 @@
 
 ## 日本語
 
+> [!IMPORTANT]
+> このプラグインの更新は終了しました。後継の [ClipShelf](https://github.com/raguragu77/ClipShelf.Fluent.Plugin) を使用してください。「結果を保持」した項目は、ClipShelf の初回の起動時に引き継がれます。
+
 [Fluent Search](https://fluentsearch.net) でクリップボードの履歴を検索するプラグインです。[adirh3/Clipboard.Fluent.Plugin](https://github.com/adirh3/Clipboard.Fluent.Plugin) を基に、画像と OCR 検索への対応などを加えた非公式版です。公式のリリースではないため、不具合をオリジナルの作者に問い合わせないでください。
 
 ### 使い方
@@ -44,6 +47,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 アンインストールするには、Fluent Search を終了し、`%APPDATA%\Blast\FluentSearchPlugins\Clipboard` を削除します。
 
 ## English
+
+> [!IMPORTANT]
+> This plugin is no longer updated. Please use its successor, [ClipShelf](https://github.com/raguragu77/ClipShelf.Fluent.Plugin). Items you saved with "Keep result" are imported when ClipShelf starts for the first time.
 
 A [Fluent Search](https://fluentsearch.net) plugin for searching in your clipboard history. This is an unofficial build based on [adirh3/Clipboard.Fluent.Plugin](https://github.com/adirh3/Clipboard.Fluent.Plugin) that adds, among other things, images and OCR search. Please don't report problems with it to the original author.
 

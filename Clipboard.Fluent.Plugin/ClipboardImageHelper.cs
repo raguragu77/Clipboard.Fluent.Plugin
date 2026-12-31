@@ -5,6 +5,7 @@ using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 
 namespace Clipboard.Fluent.Plugin
@@ -15,10 +16,19 @@ namespace Clipboard.Fluent.Plugin
     internal static class ClipboardImageHelper
     {
         private const uint CF_DIB = 8;
+        private const uint CF_UNICODETEXT = 13;
         private const uint GMEM_MOVEABLE = 0x0002;
         private const int ThumbnailSize = 256;
 
         private static readonly uint PngFormat = RegisterClipboardFormat("PNG");
+
+        // Set by password managers and similar apps on content that must not end up in a clipboard history
+        // https://learn.microsoft.com/windows/win32/dataxchg/clipboard-formats#cloud-clipboard-and-clipboard-history-formats
+        private static readonly uint ExcludeFormat =
+            RegisterClipboardFormat("ExcludeClipboardContentFromMonitorProcessing");
+        private static readonly uint CanIncludeFormat = RegisterClipboardFormat("CanIncludeInClipboardHistory");
+        // Older convention, e.g. used by KeePass
+        private static readonly uint ViewerIgnoreFormat = RegisterClipboardFormat("Clipboard Viewer Ignore");
 
         public static string ImagesDirectory { get; } = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -29,6 +39,48 @@ namespace Clipboard.Fluent.Plugin
         public static bool HasImage()
         {
             return IsClipboardFormatAvailable(PngFormat) || IsClipboardFormatAvailable(CF_DIB);
+        }
+
+        /// <summary>
+        /// Reads the text currently on the clipboard, unless its owner asked to keep it out of clipboard histories.
+        /// Returns false if the clipboard is in use by another application, so the caller can try again.
+        /// </summary>
+        public static bool TryReadText(out string text, out bool isExcluded)
+        {
+            text = null;
+            isExcluded = false;
+            if (!TryOpenClipboard())
+                return false;
+            try
+            {
+                // Checked while the clipboard is open, so the content can't change in between
+                isExcluded = IsExcludedFromHistory();
+                if (isExcluded || !IsClipboardFormatAvailable(CF_UNICODETEXT))
+                    return true;
+
+                byte[] raw = CopyClipboardData(CF_UNICODETEXT);
+                if (raw == null)
+                    return true;
+                string value = Encoding.Unicode.GetString(raw);
+                int end = value.IndexOf('\0');
+                text = end >= 0 ? value.Substring(0, end) : value;
+                return true;
+            }
+            finally
+            {
+                CloseClipboard();
+            }
+        }
+
+        private static bool IsExcludedFromHistory()
+        {
+            if (IsClipboardFormatAvailable(ExcludeFormat) || IsClipboardFormatAvailable(ViewerIgnoreFormat))
+                return true;
+            if (!IsClipboardFormatAvailable(CanIncludeFormat))
+                return false;
+            // A DWORD, 0 means that the content must not be included
+            byte[] value = CopyClipboardData(CanIncludeFormat);
+            return value is {Length: >= 4} && BitConverter.ToInt32(value, 0) == 0;
         }
 
         /// <summary>
@@ -47,6 +99,9 @@ namespace Clipboard.Fluent.Plugin
                 return false;
             try
             {
+                if (IsExcludedFromHistory())
+                    return false;
+
                 if (IsClipboardFormatAvailable(PngFormat))
                 {
                     raw = CopyClipboardData(PngFormat);

@@ -1,6 +1,5 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.ComponentModel;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -25,13 +24,16 @@ namespace Clipboard.Fluent.Plugin
         // Unsaved images are kept on disk, so only keep the latest ones
         private const int MaxUnsavedImages = 30;
 
+        // How often to check whether something new was copied. Only reads a counter, so this is cheap
+        private const int PollIntervalMs = 200;
+
         private readonly Thread _thread;
+        // Guards the history, which is used by the monitoring thread and by searches / operations
+        private readonly object _historyLock = new();
         private readonly SearchApplicationInfo _applicationInfo;
         private HashSet<ClipboardHistoryItem> _clipboardHistory = new();
         private readonly List<ISearchOperation> _supportedOperations;
         private readonly List<ISearchOperation> _imageOperations;
-        private uint _lastImageSequence;
-        private ClipboardHistoryItem _lastImageItem;
         private readonly List<SearchTag> _searchTags;
         private readonly ClipboardSearchAppSettings _clipboardSettings;
 
@@ -69,39 +71,68 @@ namespace Clipboard.Fluent.Plugin
                 DefaultSearchTags = new List<SearchTag>()
             };
             _applicationInfo.SettingsPage = _clipboardSettings = new ClipboardSearchAppSettings(_applicationInfo);
-            // ReSharper disable once AsyncVoidLambda
-            _thread = new Thread(async () =>
+            _thread = new Thread(MonitorClipboard) {IsBackground = true, Name = "Clipboard history"};
+        }
+
+        private void MonitorClipboard()
+        {
+            uint? lastSequence = null;
+            while (true)
             {
-                while (true)
+                try
                 {
-                    try
-                    {
-                        string currentText = TextCopy.Clipboard.GetText();
-                        var clipboardHistoryItem = new ClipboardHistoryItem {Text = currentText};
-
-                        if (!string.IsNullOrWhiteSpace(currentText))
-                        {
-                            if (_clipboardHistory.TryGetValue(clipboardHistoryItem,
-                                    out ClipboardHistoryItem cachedItem))
-                                cachedItem.LastCopied = DateTime.Now;
-                            else
-                                _clipboardHistory.Add(clipboardHistoryItem);
-                        }
-                        else
-                        {
-                            // Only look for images when there is no text, since some apps (e.g. Excel)
-                            // put both a text and an image representation on the clipboard
-                            CaptureClipboardImage();
-                        }
-                    }
-                    catch (Win32Exception)
-                    {
-                        // Access denied, can't copy this text
-                    }
-
-                    await Task.Delay(5000);
+                    // Read before the content: if it changes while reading, it is read again next time
+                    uint sequence = ClipboardImageHelper.SequenceNumber;
+                    if (sequence != lastSequence && CaptureClipboard())
+                        lastSequence = sequence;
                 }
-            });
+                catch (Exception)
+                {
+                    // Never let an unexpected clipboard problem stop the clipboard monitoring
+                }
+
+                Thread.Sleep(PollIntervalMs);
+            }
+        }
+
+        /// <summary>
+        /// Adds the current clipboard content to the history. Returns false if it should be tried again.
+        /// </summary>
+        private bool CaptureClipboard()
+        {
+            if (!ClipboardImageHelper.TryReadText(out string currentText, out bool isExcluded))
+                return false;
+            if (isExcluded)
+                return true;
+
+            if (string.IsNullOrWhiteSpace(currentText))
+            {
+                // Only look for images when there is no text, since some apps (e.g. Excel)
+                // put both a text and an image representation on the clipboard
+                CaptureClipboardImage();
+                return true;
+            }
+
+            AddOrRefresh(new ClipboardHistoryItem {Text = currentText});
+            return true;
+        }
+
+        /// <summary>
+        /// Returns false if the item was already in the history, it is then only marked as recently copied.
+        /// </summary>
+        private bool AddOrRefresh(ClipboardHistoryItem item)
+        {
+            lock (_historyLock)
+            {
+                if (_clipboardHistory.TryGetValue(item, out ClipboardHistoryItem cachedItem))
+                {
+                    cachedItem.LastCopied = DateTime.Now;
+                    return false;
+                }
+
+                _clipboardHistory.Add(item);
+                return true;
+            }
         }
 
         public ValueTask LoadSearchApplicationAsync()
@@ -127,48 +158,27 @@ namespace Clipboard.Fluent.Plugin
 
         private void CaptureClipboardImage()
         {
-            try
+            if (!ClipboardImageHelper.TryReadImage(out byte[] png, out int width, out int height))
+                return;
+
+            string hash = ClipboardImageHelper.ComputeHash(png);
+            var imageItem = new ClipboardHistoryItem
             {
-                if (!ClipboardImageHelper.HasImage())
+                ImageHash = hash, ImageWidth = width, ImageHeight = height
+            };
+
+            lock (_historyLock)
+            {
+                // Written inside the lock, so removing the same image can't delete the new files
+                if (!_clipboardHistory.Contains(imageItem))
+                    ClipboardImageHelper.SaveImageFiles(hash, png);
+                if (!AddOrRefresh(imageItem))
                     return;
-
-                uint sequence = ClipboardImageHelper.SequenceNumber;
-                if (sequence == _lastImageSequence && _lastImageItem != null)
-                {
-                    // Same image is still on the clipboard
-                    _lastImageItem.LastCopied = DateTime.Now;
-                    return;
-                }
-
-                if (!ClipboardImageHelper.TryReadImage(out byte[] png, out int width, out int height))
-                    return;
-
-                _lastImageSequence = sequence;
-                string hash = ClipboardImageHelper.ComputeHash(png);
-                var imageItem = new ClipboardHistoryItem
-                {
-                    ImageHash = hash, ImageWidth = width, ImageHeight = height
-                };
-
-                if (_clipboardHistory.TryGetValue(imageItem, out ClipboardHistoryItem cachedItem))
-                {
-                    cachedItem.LastCopied = DateTime.Now;
-                    _lastImageItem = cachedItem;
-                    return;
-                }
-
-                ClipboardImageHelper.SaveImageFiles(hash, png);
-                _clipboardHistory.Add(imageItem);
-                _lastImageItem = imageItem;
                 TrimImageHistory();
+            }
 
-                // Don't wait for OCR, the image is searchable by its size until the text is ready
-                _ = Task.Run(() => RecognizeImageTextAsync(imageItem, png));
-            }
-            catch (Exception)
-            {
-                // Never let an unexpected image/clipboard problem stop the clipboard monitoring
-            }
+            // Don't wait for OCR, the image is searchable by its size until the text is ready
+            _ = Task.Run(() => RecognizeImageTextAsync(imageItem, png));
         }
 
         private async Task RecognizeImageTextAsync(ClipboardHistoryItem imageItem, byte[] png)
@@ -230,8 +240,11 @@ namespace Clipboard.Fluent.Plugin
                     !searchTagIsNotEmpty && searchTextIsEmpty)
                     yield break;
 
-                foreach (ClipboardHistoryItem clipboardHistoryItem in _clipboardHistory.OrderByDescending(s =>
-                             s.LastCopied))
+                List<ClipboardHistoryItem> items;
+                lock (_historyLock)
+                    items = _clipboardHistory.OrderByDescending(s => s.LastCopied).ToList();
+
+                foreach (ClipboardHistoryItem clipboardHistoryItem in items)
                 {
                     string copy = clipboardHistoryItem.GetSearchText();
                     double score = copy.SearchTokens(searchedText);
@@ -266,8 +279,15 @@ namespace Clipboard.Fluent.Plugin
 
             if (selectedOperationType == typeof(SaveSearchOperation))
             {
-                _clipboardSettings.ClipboardHistoryItems.Add(clipboardSearchResult.ClipboardHistoryItem);
-                clipboardSearchResult.ClipboardHistoryItem.IsSaved = true;
+                ClipboardHistoryItem savedItem = clipboardSearchResult.ClipboardHistoryItem;
+                lock (_historyLock)
+                {
+                    savedItem.IsSaved = true;
+                    // Replace the list instead of changing it, since it may be being written to the settings file
+                    if (!_clipboardSettings.ClipboardHistoryItems.Contains(savedItem))
+                        _clipboardSettings.ClipboardHistoryItems =
+                            new List<ClipboardHistoryItem>(_clipboardSettings.ClipboardHistoryItems) {savedItem};
+                }
 
                 // Save settings
                 SettingsUtils.SaveSettings(_clipboardSettings);
@@ -300,20 +320,29 @@ namespace Clipboard.Fluent.Plugin
 
             if (selectedOperationType == typeof(ClearAllSearchOperation))
             {
-                foreach (ClipboardHistoryItem unsavedImage in _clipboardHistory.Where(s => s.IsImage() && !s.IsSaved))
-                    ClipboardImageHelper.DeleteImageFiles(unsavedImage.ImageHash);
-                _clipboardHistory.RemoveWhere(s => !s.IsSaved);
-                _lastImageItem = null;
+                lock (_historyLock)
+                {
+                    foreach (ClipboardHistoryItem unsavedImage in _clipboardHistory
+                                 .Where(s => s.IsImage() && !s.IsSaved))
+                        ClipboardImageHelper.DeleteImageFiles(unsavedImage.ImageHash);
+                    _clipboardHistory.RemoveWhere(s => !s.IsSaved);
+                }
+
                 return new ValueTask<IHandleResult>(new HandleResult(true, true));
             }
 
             if (selectedOperationType == typeof(RemoveSearchOperation))
             {
                 ClipboardHistoryItem removedItem = clipboardSearchResult.ClipboardHistoryItem;
-                _clipboardHistory.Remove(removedItem);
-                removedItem.IsSaved = false;
-                if (_clipboardSettings.ClipboardHistoryItems.Contains(removedItem))
-                    _clipboardSettings.ClipboardHistoryItems.Remove(removedItem);
+                lock (_historyLock)
+                {
+                    _clipboardHistory.Remove(removedItem);
+                    removedItem.IsSaved = false;
+                    // Older versions could save the same item more than once, so remove all of them
+                    _clipboardSettings.ClipboardHistoryItems = _clipboardSettings.ClipboardHistoryItems
+                        .Where(s => !s.Equals(removedItem)).ToList();
+                }
+
                 searchResult.RemoveResult = true;
 
                 if (removedItem.IsImage())
@@ -323,7 +352,6 @@ namespace Clipboard.Fluent.Plugin
                         ClipboardImageHelper.ComputeHash(png) == removedItem.ImageHash)
                         ClipboardImageHelper.ClearClipboard();
                     ClipboardImageHelper.DeleteImageFiles(removedItem.ImageHash);
-                    _lastImageItem = null;
                 }
                 // If the current text is in the clipboard then replace it with empty string so it won't be added to history again
                 else if (TextCopy.Clipboard.GetText() == searchResult.ResultName)
